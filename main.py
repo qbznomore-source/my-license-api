@@ -9,11 +9,16 @@ from typing import Any, NotRequired, TypedDict, cast
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
+from postgrest import APIError
 from supabase import Client, create_client
 import uvicorn
 
 app = FastAPI(title="License Verification API")
 _NONCE_MIN_LENGTH = 24
+DEFAULT_LICENSE_TABLE = "licenses"
+DEFAULT_LOGIN_ATTEMPTS_TABLE = "login_attempts"
+DEFAULT_LICENSE_LOG_TABLE = "license_logs"
+SCHEMA_SQL_FILENAME = "supabase_schema.sql"
 
 
 class LicenseRow(TypedDict):
@@ -95,6 +100,37 @@ def _env_flag(name: str, default: bool = True) -> bool:
     return value.strip().lower() not in {"0", "false", "no", "off"}
 
 
+def _get_table_name(env_name: str, default: str) -> str:
+    value = os.getenv(env_name, "").strip()
+    return value or default
+
+
+def _get_license_table_name() -> str:
+    return _get_table_name("LICENSE_TABLE", DEFAULT_LICENSE_TABLE)
+
+
+def _get_login_attempts_table_name() -> str:
+    return _get_table_name("LOGIN_ATTEMPTS_TABLE", DEFAULT_LOGIN_ATTEMPTS_TABLE)
+
+
+def _get_license_log_table_name() -> str:
+    return _get_table_name("LICENSE_LOG_TABLE", DEFAULT_LICENSE_LOG_TABLE)
+
+
+def _is_missing_table_error(exc: Exception) -> bool:
+    return isinstance(exc, APIError) and exc.code == "PGRST205"
+
+
+def _build_missing_table_detail(table_name: str, *, env_name: str | None = None) -> str:
+    detail = (
+        f"Supabase table 'public.{table_name}' was not found. "
+        f"Create it by running '{SCHEMA_SQL_FILENAME}' in the Supabase SQL Editor."
+    )
+    if env_name:
+        detail += f" If your table uses a different name, set {env_name}."
+    return detail
+
+
 def _parse_expiry_date(value: str | None) -> datetime | None:
     if not value:
         return None
@@ -146,13 +182,16 @@ def _get_login_attempt(
     *,
     hwid: str,
 ) -> LoginAttemptRow | None:
-    response = (
-        supabase.table("login_attempts")
-        .select("*")
-        .eq("hwid", hwid)
-        .maybe_single()
-        .execute()
-    )
+    try:
+        response = (
+            supabase.table(_get_login_attempts_table_name())
+            .select("*")
+            .eq("hwid", hwid)
+            .maybe_single()
+            .execute()
+        )
+    except Exception:
+        return None
     if response is None or not isinstance(response.data, dict):
         return None
     return cast(LoginAttemptRow, response.data)
@@ -160,7 +199,7 @@ def _get_login_attempt(
 
 def _clear_login_attempts(supabase: Client, *, hwid: str) -> None:
     try:
-        supabase.table("login_attempts").delete().eq("hwid", hwid).execute()
+        supabase.table(_get_login_attempts_table_name()).delete().eq("hwid", hwid).execute()
     except Exception:
         return
 
@@ -172,32 +211,39 @@ def _record_failed_login_attempt(
     now: datetime,
     current_attempt: LoginAttemptRow | None,
 ) -> int:
+    attempts_table_name = _get_login_attempts_table_name()
     if current_attempt is not None:
         new_count = current_attempt["attempts"] + 1
+        try:
+            (
+                supabase.table(attempts_table_name)
+                .update(
+                    {
+                        "attempts": new_count,
+                        "last_attempt": now.isoformat(),
+                    }
+                )
+                .eq("hwid", hwid)
+                .execute()
+            )
+        except Exception:
+            return new_count
+        return new_count
+
+    try:
         (
-            supabase.table("login_attempts")
-            .update(
+            supabase.table(attempts_table_name)
+            .insert(
                 {
-                    "attempts": new_count,
+                    "hwid": hwid,
+                    "attempts": 1,
                     "last_attempt": now.isoformat(),
                 }
             )
-            .eq("hwid", hwid)
             .execute()
         )
-        return new_count
-
-    (
-        supabase.table("login_attempts")
-        .insert(
-            {
-                "hwid": hwid,
-                "attempts": 1,
-                "last_attempt": now.isoformat(),
-            }
-        )
-        .execute()
-    )
+    except Exception:
+        return 1
     return 1
 
 
@@ -315,7 +361,7 @@ def _log_license_event(
     if not _env_flag("LICENSE_ACTIVITY_LOGGING", default=True):
         return
 
-    table_name = os.getenv("LICENSE_LOG_TABLE", "license_logs")
+    table_name = _get_license_log_table_name()
     payload = {
         "license_key": key,
         "hwid": hwid,
@@ -397,6 +443,7 @@ def verify_license(
     now = datetime.now(timezone.utc)
     client_ip = request.client.host if request.client is not None else None
     version_info = _get_version_info(app_version)
+    license_table_name = _get_license_table_name()
     clean_key = key.strip()
     clean_hwid = hwid.strip()
     clean_nonce = nonce.strip() if isinstance(nonce, str) else ""
@@ -483,13 +530,30 @@ def verify_license(
             _clear_login_attempts(supabase, hwid=clean_hwid)
             attempt_data = None
 
-    license_response = (
-        supabase.table("licenses")
-        .select("*")
-        .eq("key", clean_key)
-        .limit(1)
-        .execute()
-    )
+    try:
+        license_response = (
+            supabase.table(license_table_name)
+            .select("*")
+            .eq("key", clean_key)
+            .limit(1)
+            .execute()
+        )
+    except Exception as exc:
+        detail = "Could not read license data from the database."
+        if _is_missing_table_error(exc):
+            detail = _build_missing_table_detail(license_table_name, env_name="LICENSE_TABLE")
+        return _respond_with_log(
+            supabase,
+            key=clean_key,
+            hwid=clean_hwid,
+            nonce=clean_nonce,
+            status="server_config_error",
+            detail=detail,
+            status_code=500,
+            app_version=app_version,
+            client_ip=client_ip,
+            version_info=version_info,
+        )
 
     if not license_response.data or not isinstance(license_response.data, list):
         attempt_count = _record_failed_login_attempt(
@@ -590,12 +654,29 @@ def verify_license(
 
     registered_hwid = (license_data["hwid"] or "").strip()
     if not registered_hwid:
-        update_response = (
-            supabase.table("licenses")
-            .update({"hwid": clean_hwid})
-            .eq("key", clean_key)
-            .execute()
-        )
+        try:
+            update_response = (
+                supabase.table(license_table_name)
+                .update({"hwid": clean_hwid})
+                .eq("key", clean_key)
+                .execute()
+            )
+        except Exception as exc:
+            detail = "Could not update the license in the database."
+            if _is_missing_table_error(exc):
+                detail = _build_missing_table_detail(license_table_name, env_name="LICENSE_TABLE")
+            return _respond_with_log(
+                supabase,
+                key=clean_key,
+                hwid=clean_hwid,
+                nonce=clean_nonce,
+                status="server_config_error",
+                detail=detail,
+                status_code=500,
+                app_version=app_version,
+                client_ip=client_ip,
+                version_info=version_info,
+            )
         if not update_response.data:
             return _respond_with_log(
                 supabase,
